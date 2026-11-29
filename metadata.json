@@ -1,0 +1,6 @@
+{
+  "name": "Cristalina Advance",
+  "description": "Android operations app for Cristalina Complaints with Statiq NOC Suite v5.1, mobile and desktop views, file upload/download, and push notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

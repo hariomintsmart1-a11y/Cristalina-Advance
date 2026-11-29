@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cristalina Advance</string>
+    <string name="nav_complaints">Complaints</string>
+    <string name="nav_noc_dashboard">NOC Suite</string>
+    <string name="tab_cristalina">Cristalina</string>
+    <string name="tab_csms">CSMS Logs</string>
+    <string name="tab_support">Support Web</string>
+    <string name="action_split_view">Toggle split view</string>
+    <string name="action_screenshot">Capture screenshot</string>
+    <string name="action_copy_paste">Copy or paste</string>
+    <string name="designed_by_credit">Designed by Hari Mishra</string>
+    <string name="sign_in_title">Sign in to Cristalina Advance</string>
+    <string name="sign_in_subtitle">Enter your operator credentials to access NOC, CSMS &amp; Support portals</string>
+    <string name="sign_in_username">Username</string>
+    <string name="sign_in_password">Password</string>
+    <string name="sign_in_button">Sign In</string>
+    <string name="action_lock_app">Lock / Sign Out</string>
+    <string name="nav_downloads">Downloads</string>
+    <string name="nav_alerts">Alerts</string>
+    <string name="mode_mobile">Mobile</string>
+    <string name="mode_desktop">Desktop</string>
+    <string name="action_back">Go back</string>
+    <string name="action_forward">Go forward</string>
+    <string name="action_refresh">Reload page</string>
+    <string name="action_fullscreen">Toggle fullscreen</string>
+    <string name="action_exit_fullscreen">Show controls</string>
+    <string name="upload_chooser_title">Attach File or Photo</string>
+    <string name="upload_camera">GPS Camera (Location &amp; Time)</string>
+    <string name="upload_gallery">Pick Photo or Video</string>
+    <string name="upload_files">Browse Device Files</string>
+    <string name="notif_channel_alerts_name">NOC Complaint Alerts</string>
+    <string name="notif_channel_alerts_desc">New complaints, overdue SLA tickets, and critical alerts from Cristalina Advance</string>
+    <string name="notif_channel_sync_name">Background Sync &amp; Reminders</string>
+    <string name="notif_channel_sync_desc">Periodic NOC background monitoring and SLA reminders</string>
+    <string name="notif_channel_downloads_name">File Downloads</string>
+    <string name="notif_channel_downloads_desc">Notifications when CSV exports or attachments finish downloading</string>
+    <string name="default_update_manifest_url" translatable="false"></string>
+</resources>

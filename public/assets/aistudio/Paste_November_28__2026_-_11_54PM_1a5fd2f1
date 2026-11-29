@@ -1,0 +1,1316 @@
+// ==UserScript==
+// @name         Statiq NOC Suite for Cristalina
+// @namespace    statiq-noc
+// @version      5.0
+// @description  Advanced NOC Dashboard: multi-select filters, charger type, frozen complaint columns, engineer matrix, action queue, live sync and exports
+// @match        https://cristalina.statiq.in/*
+// @grant        none
+// @sandbox      raw
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  if (window.__NQ4__) return;
+  window.__NQ4__ = true;
+
+  const CACHE = 'nq4_cache', PREF = 'nq4_pref', VIEWKEY = 'nq4_view';
+  const OPEN_ST = ['OPEN', 'IN_PROGRESS', 'UNDER_OBSERVATION'];
+  const ST_LABEL = { OPEN: 'Open', IN_PROGRESS: 'In Progress', UNDER_OBSERVATION: 'Under Observation', RESOLVED: 'Resolved', DEFERRED: 'Deferred' };
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const C = { navy: '#101941', muted: '#888888', light: '#B7BAC6', orange: '#FC5735', red: '#E5484D', amber: '#E8A317', green: '#16A34A', blue: '#2563EB', purple: '#7C3AED', line: '#EEF0F4', bg: '#F7F8FA' };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const isBlank = v => ['', '-', '--', 'na', 'n/a', 'null', 'undefined', 'none'].includes(String(v || '').trim().toLowerCase());
+  const cell = v => isBlank(v) ? '' : String(v);
+  const fmtD = d => d ? `${String(d.getDate()).padStart(2, '0')}-${MON[d.getMonth()]}-${d.getFullYear()}` : '';
+  const today0 = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const onComplaints = () => /^\/complaints\/?$/i.test(location.pathname);
+  const pretty = s => String(s || '').replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+
+  function rt(v, d = 0) {
+    if (v == null || typeof v === 'boolean' || d > 14) return '';
+    if (typeof v !== 'object') return String(v);
+    if (Array.isArray(v)) return v.map(x => rt(x, d + 1)).join(' ');
+    const p = v.props || {};
+    let s = rt(p.children, d + 1);
+    if (!s.trim()) for (const k of ['statusId', 'label', 'title', 'value', 'text', 'date', 'name'])
+      if (p[k] != null && typeof p[k] !== 'function') { s = rt(p[k], d + 1); if (s.trim()) break; }
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  function statusOf(v) {
+    try { const id = v.props.children.props.statusId; if (id) return id; } catch (e) {}
+    const t = rt(v).toUpperCase().replace(/\s+/g, '_'); return t || '?';
+  }
+
+  function parseDate(s) {
+    s = String(s || '').trim(); if (isBlank(s)) return null; let m;
+    if ((m = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/))) return new Date(+m[1], m[2] - 1, +m[3]);
+    if ((m = s.match(/(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})/))) return new Date(+m[3], m[2] - 1, +m[1]);
+    const d = new Date(s.replace(/\s+IST$/, ' GMT+0530')); return isNaN(d) ? null : d;
+  }
+
+  function cpoOf(x) {
+    if (!isBlank(x.parent)) return x.parent;
+    const s = (x.station + ' ' + x.charger).toLowerCase();
+    const rules = [[/\bnia\b|noida international/, 'NIA'], [/eesl/, 'EESL'], [/mlcp/, 'MLCP'], [/hyundai/, 'Hyundai'], [/\butc\b/, 'UTC'], [/\bhub\b/, 'Hub'], [/\bkia\b/, 'Kia'], [/tata/, 'Tata'], [/\bmg\b/, 'MG'], [/shell/, 'Shell'], [/statiq/, 'Statiq']];
+    for (const [re, n] of rules) if (re.test(s)) return n;
+    if (!isBlank(x.account)) return x.account;
+    return 'Other';
+  }
+
+  function fiberOf(el) { const k = el && Object.keys(el).find(k => k.startsWith('__reactFiber')); return k ? el[k] : null; }
+  function gridRows() {
+    let f = fiberOf(document.querySelector('.ag-root-wrapper'));
+    for (let i = 0; i < 80 && f; i++, f = f.return) { const p = f.memoizedProps; if (p && Array.isArray(p.rowData)) return p.rowData; }
+    return null;
+  }
+  function gridApi() {
+    let f = fiberOf(document.querySelector('.ag-root-wrapper'));
+    for (let i = 0; i < 20 && f; i++, f = f.return) { const sn = f.stateNode; if (sn && sn.api && sn.api.getGridOption) return sn.api; }
+    return null;
+  }
+
+  function norm(r) {
+    const planS = rt(r.planned_date), idS = rt(r.complaint_id);
+    return {
+      id: (idS.match(/\d+/) || [''])[0], onHold: /on hold/i.test(idS), status: statusOf(r.status), plan: isBlank(planS) ? '' : planS,
+      eng: rt(r.assigned_engineer), asp: rt(r.assigned_asp_engineer), aspCo: rt(r.asp_engineering_company_name), vendor: rt(r.assigned_vendor),
+      station: rt(r.station_name), charger: rt(r.charger_name), chargerType: rt(r.charger_type || r.chargerType || r.charger_category || r.charger_model_type || r.evse_type),
+      type: rt(r.complaint_type), sub: rt(r.subtype), prio: rt(r.priority),
+      dept: rt(r.department), zone: rt(r.zone), state: rt(r.state), city: rt(r.city), parent: rt(r.parent_account_name), account: rt(r.account_name),
+      created: rt(r.created_at), holdTat: rt(r.on_hold_tat),
+      cin: rt(r.cin), problem: rt(r.problem_reported), address: rt(r.address), custName: rt(r.customer_name), custNo: rt(r.customer_number),
+      oem: rt(r.parent_account_name), spare: rt(r.part_replaced), comment: rt(r.latest_comment || r.last_comment || r.comment)
+    };
+  }
+
+  let newIds = new Set();
+  function enrich(x) {
+    const t = today0(), pd = parseDate(x.plan), cd = parseDate(x.created);
+    x.engBlank = isBlank(x.eng); x.aspBlank = isBlank(x.asp);
+    x.isOpen = OPEN_ST.includes(x.status);
+    x.late = pd ? Math.round((t - new Date(pd).setHours(0, 0, 0, 0)) / 86400000) : null;
+    x.tatHrs = cd ? Math.max(0, Math.floor((Date.now() - cd.getTime()) / 3600000)) : '';
+    x.ageDays = cd ? Math.max(0, Math.floor((Date.now() - cd.getTime()) / 86400000)) : 0;
+    x.planStatus = !pd ? 'No Plan' : x.late > 0 ? 'Passed' : x.late === 0 ? 'Due Today' : 'Upcoming';
+    x.over = x.planStatus === 'Passed' && x.isOpen;
+    x.planFmt = fmtD(pd);
+    x.pday = !pd ? 'No Plan' : x.late > 0 ? 'Overdue' : x.late === 0 ? 'Today' : x.late === -1 ? 'Tomorrow' : x.late >= -6 ? fmtD(pd).slice(0, 6) : 'Later';
+    x.cpo = cpoOf(x);
+    x.aging = x.ageDays <= 2 ? '0-2 days' : x.ageDays <= 7 ? '3-7 days' : x.ageDays <= 15 ? '8-15 days' : x.ageDays <= 30 ? '16-30 days' : '30+ days';
+    x.isNew = newIds.has(x.id);
+    let score = 0; const why = [];
+    if (x.over) { score += 1000 + x.late * 10; why.push(`Plan passed ${x.late}d`); }
+    else if (x.planStatus === 'Due Today') { score += 600; why.push('Due today'); }
+    if (x.engBlank) { score += 300; why.push('No Statiq ER'); }
+    if (x.planStatus === 'No Plan') { score += 200; why.push('No plan date'); }
+    if (/critical/i.test(x.prio)) { score += 150; why.push('Critical'); } else if (/high/i.test(x.prio)) score += 50;
+    if (x.onHold) why.push('On hold');
+    score += x.ageDays * 3;
+    x.score = score; x.why = why.join(' · ') || (x.ageDays > 7 ? `Aged ${x.ageDays}d` : '');
+    x.below = x.over ? `Yes (${x.late}d late)` : x.planStatus === 'No Plan' ? 'No plan' : 'No';
+    x.holdTxt = x.onHold ? 'Yes' + (cell(x.holdTat) ? ' · ' + x.holdTat : '') : (cell(x.holdTat) ? 'Was on hold · ' + x.holdTat : 'No');
+    if (isBlank(x.chargerType)) {
+      const ct = (x.charger + ' ' + x.station).toLowerCase();
+      x.chargerType = /\bac\b|type.?2|7\.4|11\s?kw|22\s?kw/.test(ct) ? 'AC' :
+        /\bdc\b|ccs2|gb.?t|30\s?kw|50\s?kw|60\s?kw|120\s?kw|240\s?kw/.test(ct) ? 'DC' : 'Not Available';
+    }
+    x.blob = [x.id, x.cin, x.charger, x.chargerType, x.problem, x.eng, x.asp, x.aspCo, x.station, x.city, x.state, x.cpo, x.sub, x.type].join(' ').toLowerCase();
+    return x;
+  }
+
+  const VIEW = [
+    ['Complaint-ID', r => r.id], ['Charger Name', r => r.charger], ['CIN', r => r.cin], ['State', r => r.state], ['City', r => r.city],
+    ['Reported Problem', r => r.problem], ['Address', r => r.address], ['Customer Name', r => r.custName], ['Mobile Number', r => r.custNo],
+    ['OEM', r => r.oem], ['CPO', r => r.cpo], ['Required Spare', r => r.spare], ['Ageing', r => r.ageDays], ['TAT in Hrs', r => r.tatHrs],
+    ['Column1', () => ''], ['Rating', () => ''], ['Dependency', () => ''], ['Remarks', r => r.why],
+    ['ASP ER Name2', r => cell(r.aspCo) || cell(r.vendor)], ['Planned Date', r => r.planFmt], ['ASP engineer Name', r => cell(r.asp)],
+    ['Statiq Engineer', r => cell(r.eng)], ['On Hold', r => r.holdTxt], ['Latest Comment', r => cell(r.comment)], ['ER Planned Below Schedule', r => r.below]
+  ];
+  const tsv = rows => [VIEW.map(c => c[0]).join('\t')].concat(rows.map(r => VIEW.map(c => cell(c[1](r)).replace(/[\t\n\r]+/g, ' ')).join('\t'))).join('\n');
+
+  let store = new Map(), scannedAt = null, mode = 'page';
+  let pref = { zone: [], state: [], dept: [], st: OPEN_ST.slice(), auto: 0, topN: 10, layout: true };
+  try { Object.assign(pref, JSON.parse(localStorage.getItem(PREF) || '{}')); } catch (e) {}
+  ['zone', 'state', 'dept'].forEach(k => { if (!Array.isArray(pref[k])) pref[k] = pref[k] ? [pref[k]] : []; });
+  if (!Array.isArray(pref.st)) pref.st = OPEN_ST.slice();
+  const savePref = () => { try { localStorage.setItem(PREF, JSON.stringify(pref)); } catch (e) {} };
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE) || 'null');
+    if (c && c.rows) { c.rows.forEach(r => store.set(r.id, r)); scannedAt = c.at; newIds = new Set(c.newIds || []); mode = 'scan'; }
+  } catch (e) {}
+  let view = sessionStorage.getItem(VIEWKEY) || 'complaints';
+  let filters = {}, kpi = 'all', q = '', sortKey = 'score', sortDir = -1, scanning = false, stopScan = false, showList = false, lastView = [], openMultiKey = '';
+
+  const css = document.createElement('style');
+  css.id = 'nq-style';
+  css.textContent = `
+  .nq, .nq *{box-sizing:border-box;font-family:MarkPro,'Segoe UI',Arial,sans-serif}
+  .nq{color:${C.navy}}
+  .nq-hide{display:none !important}
+  .nq-tabs{display:flex;gap:26px;border-bottom:1px solid ${C.line};margin:2px 0 14px;padding:0 2px}
+  .nq-tab{font-size:13px;font-weight:500;color:${C.light};padding:8px 0;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;align-items:center;gap:6px}
+  .nq-tab:hover{color:${C.navy}}
+  .nq-tab.on{color:${C.navy};border-bottom-color:${C.navy}}
+  .nq-badge{background:${C.orange};color:#fff;border-radius:9px;font-size:10px;padding:0 6px;line-height:16px}
+  .nq-strip{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+  .nq-pill{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid ${C.line};border-radius:8px;padding:6px 12px;cursor:pointer;box-shadow:rgba(0,0,0,.04) 1px 1px 3px;font-size:12px;color:${C.muted}}
+  .nq-pill b{font-size:15px;color:${C.navy}}
+  .nq-pill:hover{border-color:${C.orange}}
+  .nq-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .nq-strip .nq-meta{margin-left:auto;font-size:11px;color:${C.light};align-self:center}
+  .nq-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .nq-title{font-size:16px;font-weight:600}
+  .nq-sub{font-size:11.5px;color:${C.muted}}
+  .nq-grow{flex:1}
+  .nq select,.nq input{height:32px;border:1px solid #DADDE5;border-radius:6px;background:#fff;color:${C.navy};font-size:12px;padding:0 8px;outline:none}
+  .nq select:focus,.nq input:focus{border-color:${C.orange}}
+  .nq-btn{height:32px;border-radius:6px;font-size:12px;font-weight:500;padding:0 12px;cursor:pointer;border:1px solid ${C.orange};background:#fff;color:${C.orange};display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .nq-btn:hover{background:#FFF3EF}
+  .nq-btn.pri{background:${C.orange};color:#fff}
+  .nq-btn.pri:hover{background:#E84A2A}
+  .nq-btn.on{background:${C.navy};border-color:${C.navy};color:#fff}
+  .nq-chipsel{display:inline-flex;border:1px solid #DADDE5;border-radius:6px;overflow:hidden}
+  .nq-chipsel span{font-size:11.5px;padding:0 10px;line-height:30px;cursor:pointer;color:${C.muted};border-right:1px solid #DADDE5;background:#fff}
+  .nq-chipsel span:last-child{border-right:0}
+  .nq-chipsel span.on{background:${C.navy};color:#fff}
+  .nq-progress{height:4px;background:${C.line};border-radius:3px;overflow:hidden;margin:-4px 0 10px}
+  .nq-progress i{display:block;height:100%;width:0;background:${C.orange};transition:width .2s}
+  .nq-msg{font-size:11.5px;color:${C.muted};margin:-4px 0 10px;min-height:14px}
+  .nq-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+  .nq-card{background:#fff;border-radius:8px;padding:10px 14px;box-shadow:rgba(0,0,0,.05) 2px 2px 4px,rgba(0,0,0,.05) -2px -2px 4px;cursor:pointer;border:1px solid transparent;transition:.12s;position:relative}
+  .nq-card:hover{border-color:#FFD2C6}
+  .nq-card.on{border-color:${C.orange};background:#FFF8F5}
+  .nq-card .l{font-size:12px;font-weight:500;color:${C.muted};display:flex;align-items:center;gap:6px}
+  .nq-card .v{font-size:25px;font-weight:700;margin-top:4px;color:${C.navy}}
+  .nq-filters{display:flex;gap:6px;flex-wrap:wrap;margin:-2px 0 10px}
+  .nq-fchip{background:#FFF3EF;color:${C.orange};border:1px solid #FFD2C6;border-radius:14px;font-size:11.5px;padding:2px 10px;cursor:pointer}
+  .nq-fchip.clear{background:#fff;color:${C.muted};border-color:#DADDE5}
+  .nq-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px}
+  .nq-panel{background:#fff;border-radius:8px;box-shadow:rgba(0,0,0,.05) 2px 2px 4px,rgba(0,0,0,.05) -2px -2px 4px;padding:10px 12px}
+  .nq-panel h4{margin:0 0 8px;font-size:13px;font-weight:600;color:${C.navy};display:flex;align-items:center;gap:8px}
+  .nq-panel .sc{max-height:240px;overflow:auto}
+  .nq-wide{grid-column:1/-1}
+  .nq table{width:100%;border-collapse:collapse;font-size:12px}
+  .nq th{position:sticky;top:0;background:#FAFBFC;color:${C.muted};font-weight:500;text-align:left;padding:7px 8px;border-bottom:1px solid ${C.line};white-space:nowrap;z-index:1}
+  .nq th[data-sort]{cursor:pointer}
+  .nq td{padding:6px 8px;border-bottom:1px solid ${C.line};white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;color:${C.navy}}
+  .nq td.n{text-align:right;font-variant-numeric:tabular-nums}
+  .nq tr.f{cursor:pointer}.nq tr.f:hover td{background:#FFF8F5}
+  .nq tr.sel td{background:#FFEDE7}
+  .nq-qf{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;background:#fff;border-radius:8px;padding:10px 12px;margin-bottom:12px;box-shadow:rgba(0,0,0,.05) 2px 2px 4px,rgba(0,0,0,.05) -2px -2px 4px}
+  .nq-qfi{display:flex;flex-direction:column;gap:3px;font-size:11px;color:${C.muted};font-weight:500}
+  .nq-qfi select{width:100%;height:30px}
+  .nq-qfi.on span{color:${C.orange}}
+  .nq-qfi.on select{border-color:${C.orange};background:#FFF8F5}
+  .nq .cp{margin-left:6px;color:${C.light};cursor:pointer;font-size:11px}
+  .nq .cp:hover{color:${C.orange}}
+  .nq-mx td.mx{cursor:pointer;font-weight:600}
+  .nq-mx td.mx:hover{background:#FFEDE7}
+  .nq-mx td.today{color:${C.amber}}
+  .nq-mx td.z{color:#D5D8E0}
+  .nq-mx td.sel{background:#FFEDE7;outline:1px solid ${C.orange}}
+  .nq-mx tr.tot td{background:#FAFBFC;border-bottom:2px solid ${C.line}}
+  .nq-mx th:first-child,.nq-mx td:first-child{position:sticky;left:0;background:#fff;z-index:2}
+  .nq-mx th:first-child{z-index:3;background:#FAFBFC}
+  .MuiDrawer-paper.nq-cd{width:min(1120px,95vw) !important;transition:width .15s}
+  .nq-cd .nq-split{display:grid !important;grid-template-columns:minmax(0,1fr) 400px;grid-template-rows:auto auto 1fr;height:100%;min-height:0}
+  .nq-cd .nq-split>div:nth-child(1){grid-column:1/-1}
+  .nq-cd .nq-split>div:nth-child(2){display:none !important}
+  .nq-cd .nq-split>div:nth-child(3){display:block !important;width:auto !important;height:auto !important;grid-column:1;grid-row:3;overflow:auto;border-right:1px solid ${C.line};min-height:0}
+  .nq-cd .nq-split>div:nth-child(4){display:flex !important;grid-column:2;grid-row:3;min-height:0;height:auto !important;width:auto !important;background:#FCFCFD}
+  .nq .bar{position:relative}
+  .nq-panel td.bar{max-width:130px}
+  body.nq-noc-on li[class*="active"]:not(#nq-nav){background:transparent !important}
+  body.nq-noc-on li[class*="active"]:not(#nq-nav) span{color:rgb(160,168,192) !important;font-weight:400 !important}
+  .nq .bar i{position:absolute;left:0;top:5px;bottom:5px;background:#FFE4DB;border-radius:3px;z-index:0}
+  .nq .bar span{position:relative;z-index:1}
+  .nq .late{color:${C.red};font-weight:600}
+  .nq .bl{color:${C.light};font-style:italic}
+  .nq .lnk{color:#1F4FD8;text-decoration:underline;cursor:pointer}
+  .nq .new{background:${C.green};color:#fff;border-radius:4px;font-size:9.5px;padding:0 4px;margin-left:5px}
+  .nq .why{color:${C.red};font-size:11.5px}
+  .nq tr.ovr td{background:#FFF5F5}
+  #nq-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:${C.navy};color:#fff;padding:9px 18px;border-radius:8px;z-index:99999;font:13px MarkPro,'Segoe UI',Arial;display:none;box-shadow:0 6px 16px rgba(16,25,65,.25)}
+  .nq-nav-active{background:rgba(255,255,255,.1) !important;border-radius:8px}
+  .nq-nav-active a, .nq-nav-active span{color:#fff !important;font-weight:600 !important}
+  .ag-header-cell[col-id^="nq_"] .ag-header-cell-text{font-size:12px;font-weight:700;color:rgb(112,117,141);font-family:MarkPro,'Segoe UI',Arial,sans-serif}
+  .ag-row.nq-over .ag-cell{background:#FFF1F1 !important}
+  .ag-row.nq-today .ag-cell{background:#FFFBEA !important}
+  .ag-row.nq-noeng .ag-cell:first-child{box-shadow:inset 4px 0 0 ${C.amber}}  .nq-ms summary{list-style:none;cursor:pointer;min-height:34px;border:1px solid #D9DFEA;border-radius:9px;padding:8px 30px 8px 11px;background:linear-gradient(180deg,#fff,#F9FAFD);color:${C.navy};font-weight:600;position:relative;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .nq-ms summary::-webkit-details-marker{display:none}
+  .nq-ms summary:after{content:'⌄';position:absolute;right:11px;top:6px;font-size:16px;color:${C.muted}}
+  .nq-ms[open] summary{border-color:${C.orange};box-shadow:0 0 0 3px rgba(252,87,53,.09)}
+  .nq-ms .nq-ms-menu{position:absolute;top:39px;left:0;min-width:220px;width:max-content;max-width:300px;max-height:300px;overflow:auto;z-index:1000;background:#fff;border:1px solid #E5E8EF;border-radius:12px;padding:9px;box-shadow:0 12px 30px rgba(16,25,65,.16)}
+  .nq-ms .nq-ms-tools{display:flex;gap:6px;margin-bottom:7px;position:sticky;top:0;background:#fff;padding-bottom:6px}
+  .nq-ms .nq-ms-tools button{border:0;background:#F3F5F9;border-radius:6px;padding:5px 8px;color:${C.navy};font-size:11px;cursor:pointer}
+  .nq-ms .nq-ms-search{width:100%;height:30px;margin-bottom:7px}
+  .nq-ms .nq-ms-opt{display:flex;align-items:center;gap:8px;padding:6px 5px;border-radius:6px;color:${C.navy};font-weight:400;cursor:pointer}
+  .nq-ms .nq-ms-opt:hover{background:#FFF5F1}
+  .nq-ms .nq-ms-opt input{width:14px;height:14px;accent-color:${C.orange}}
+  .nq-qf .nq-ms{min-width:0;width:100%}
+  .nq-qf .nq-ms summary{font-weight:500}
+  .nq-qf .nq-ms .nq-ms-menu{width:100%;min-width:230px}
+  .nq-fchip{display:inline-flex;align-items:center;gap:5px}
+  .nq .nq-scroll-hint{font-size:11px;color:${C.muted};font-weight:400;margin-left:auto}
+  .nq .nq-panel{border:1px solid #EDF0F5;border-radius:12px;box-shadow:0 5px 18px rgba(16,25,65,.045)}
+  .nq .nq-card{border:1px solid #EDF0F5;border-radius:12px;box-shadow:0 5px 18px rgba(16,25,65,.045)}
+  .nq .nq-btn{border-radius:9px;transition:.15s}
+  .nq .nq-btn:focus-visible,.nq .nq-ms summary:focus-visible{outline:3px solid rgba(252,87,53,.2);outline-offset:2px}
+  .nq .nq-qf{border:1px solid #EDF0F5;border-radius:12px}
+  /* Action Queue: keep Complaint ID → Reported Problem visible while scrolling */
+  .nq .nq-action-table{min-width:1850px}
+  .nq .nq-action-table th:nth-child(-n+6),.nq .nq-action-table td:nth-child(-n+6){position:sticky;background:#fff;z-index:3}
+  .nq .nq-action-table th:nth-child(-n+6){background:#FAFBFC;z-index:5}
+  .nq .nq-action-table th:nth-child(1),.nq .nq-action-table td:nth-child(1){left:0;min-width:110px;width:110px}
+  .nq .nq-action-table th:nth-child(2),.nq .nq-action-table td:nth-child(2){left:110px;min-width:170px;width:170px}
+  .nq .nq-action-table th:nth-child(3),.nq .nq-action-table td:nth-child(3){left:280px;min-width:125px;width:125px}
+  .nq .nq-action-table th:nth-child(4),.nq .nq-action-table td:nth-child(4){left:405px;min-width:100px;width:100px}
+  .nq .nq-action-table th:nth-child(5),.nq .nq-action-table td:nth-child(5){left:505px;min-width:105px;width:105px}
+  .nq .nq-action-table th:nth-child(6),.nq .nq-action-table td:nth-child(6){left:610px;min-width:190px;width:190px;box-shadow:5px 0 7px -6px rgba(16,25,65,.45)}
+  .nq .nq-action-table tr:hover td:nth-child(-n+6){background:#FFF8F5}
+  @media(max-width:760px){.nq-head{align-items:stretch}.nq-ms{flex:1;min-width:130px}.nq-ms .nq-ms-menu{max-width:min(300px,85vw)}.nq-qf{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .nq .cp{margin-left:6px;color:${C.light};cursor:pointer;font-size:11px}
+  .nq .cp:hover{color:${C.orange}}
+  .nq-mx td.mx{cursor:pointer;font-weight:600}
+  .nq-mx td.mx:hover{background:#FFEDE7}
+  .nq-mx td.today{color:${C.amber}}
+  .nq-mx td.z{color:#D5D8E0}
+  .nq-mx td.sel{background:#FFEDE7;outline:1px solid ${C.orange}}
+  .nq-mx tr.tot td{background:#FAFBFC;border-bottom:2px solid ${C.line}}
+  .nq-mx th:first-child,.nq-mx td:first-child{position:sticky;left:0;background:#fff;z-index:2}
+  .nq-mx th:first-child{z-index:3;background:#FAFBFC}
+  .MuiDrawer-paper.nq-cd{width:min(1120px,95vw) !important;transition:width .15s}
+  .nq-cd .nq-split{display:grid !important;grid-template-columns:minmax(0,1fr) 400px;grid-template-rows:auto auto 1fr;height:100%;min-height:0}
+  .nq-cd .nq-split>div:nth-child(1){grid-column:1/-1}
+  .nq-cd .nq-split>div:nth-child(2){display:none !important}
+  .nq-cd .nq-split>div:nth-child(3){display:block !important;width:auto !important;height:auto !important;grid-column:1;grid-row:3;overflow:auto;border-right:1px solid ${C.line};min-height:0}
+  .nq-cd .nq-split>div:nth-child(4){display:flex !important;grid-column:2;grid-row:3;min-height:0;height:auto !important;width:auto !important;background:#FCFCFD}
+  .nq .bar{position:relative}
+  .nq-panel td.bar{max-width:130px}
+  body.nq-noc-on li[class*="active"]:not(#nq-nav){background:transparent !important}
+  body.nq-noc-on li[class*="active"]:not(#nq-nav) span{color:rgb(160,168,192) !important;font-weight:400 !important}
+  .nq .bar i{position:absolute;left:0;top:5px;bottom:5px;background:#FFE4DB;border-radius:3px;z-index:0}
+  .nq .bar span{position:relative;z-index:1}
+  .nq .late{color:${C.red};font-weight:600}
+  .nq .bl{color:${C.light};font-style:italic}
+  .nq .lnk{color:#1F4FD8;text-decoration:underline;cursor:pointer}
+  .nq .new{background:${C.green};color:#fff;border-radius:4px;font-size:9.5px;padding:0 4px;margin-left:5px}
+  .nq .why{color:${C.red};font-size:11.5px}
+  .nq tr.ovr td{background:#FFF5F5}
+  #nq-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:${C.navy};color:#fff;padding:9px 18px;border-radius:8px;z-index:99999;font:13px MarkPro,'Segoe UI',Arial;display:none;box-shadow:0 6px 16px rgba(16,25,65,.25)}
+  .nq-nav-active{background:rgba(255,255,255,.1) !important;border-radius:8px}
+  .nq-nav-active a, .nq-nav-active span{color:#fff !important;font-weight:600 !important}
+  .ag-header-cell[col-id^="nq_"] .ag-header-cell-text{font-size:12px;font-weight:700;color:rgb(112,117,141);font-family:MarkPro,'Segoe UI',Arial,sans-serif}
+  .ag-row.nq-over .ag-cell{background:#FFF1F1 !important}
+  .ag-row.nq-today .ag-cell{background:#FFFBEA !important}
+  .ag-row.nq-noeng .ag-cell:first-child{box-shadow:inset 4px 0 0 ${C.amber}}
+  `;
+  document.head.appendChild(css);
+
+  const toast = document.createElement('div'); toast.id = 'nq-toast'; document.body.appendChild(toast);
+  const say = (m, ms = 2200) => { toast.textContent = m; toast.style.display = 'block'; clearTimeout(say.t); say.t = setTimeout(() => toast.style.display = 'none', ms); };
+
+  /* =====================================================================
+     5. SIDEBAR MENU ITEM "NOC Dashboard"
+     ===================================================================== */
+  function mountNav() {
+    if (document.getElementById('nq-nav')) return;
+    const lis = [...document.querySelectorAll('li')];
+    const compLi = lis.find(l => l.textContent.trim() === 'Complaints' && l.querySelector('a'));
+    const tmpl = lis.find(l => l.textContent.trim() === 'Approvals' && l.querySelector('a')) || compLi;
+    if (!compLi || !tmpl) return;
+    const li = tmpl.cloneNode(true);
+    li.id = 'nq-nav';
+    li.className = String(tmpl.className).replace(/active/gi, 'x');
+    const a = li.querySelector('a'); a.removeAttribute('href');
+    a.style.cursor = 'pointer';
+    const sp = [...li.querySelectorAll('span')].find(s => s.textContent.trim()); if (sp) sp.textContent = 'NOC Dashboard';
+    const ic = li.querySelector('svg,img');
+    if (ic) ic.outerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex:none"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>`;
+    li.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      if (onComplaints()) { setView('noc'); return; }
+      sessionStorage.setItem(VIEWKEY, 'noc'); view = 'noc';
+      const link = compLi.querySelector('a'); if (link) link.click(); else location.href = '/Complaints';
+    }, true);
+    compLi.after(li);
+  }
+  function paintNav() {
+    const li = document.getElementById('nq-nav'); if (!li) return;
+    li.classList.toggle('nq-nav-active', onComplaints() && view === 'noc');
+    document.body.classList.toggle('nq-noc-on', onComplaints() && view === 'noc');
+  }
+
+  /* =====================================================================
+     6. MOUNT INSIDE COMPLAINTS PAGE
+     ===================================================================== */
+  const root = document.createElement('div'); root.className = 'nq'; root.id = 'nq-root';
+  root.innerHTML = `
+    <div class="nq-tabs">
+      <div class="nq-tab" data-view="complaints">Complaints</div>
+      <div class="nq-tab" data-view="noc">NOC Dashboard <span class="nq-badge" id="nq-tbadge"></span></div>
+    </div>
+    <div id="nq-strip" class="nq-strip"></div>
+    <div id="nq-noc"></div>`;
+  let host = null;
+  function findHost() {
+    const grid = document.querySelector('.ag-root-wrapper'); if (!grid) return null;
+    const metric = document.querySelector('[class*="MetricCard_metricCard"]');
+    let n = metric || grid;
+    while (n.parentElement && !n.parentElement.contains(grid)) n = n.parentElement;
+    return n.parentElement ? { parent: n.parentElement, first: n } : null;
+  }
+  function mount() {
+    if (!onComplaints()) return false;
+    if (root.isConnected) return true;
+    const h = findHost(); if (!h) return false;
+    host = h.parent;
+    host.insertBefore(root, h.first);
+    buildNoc();
+    return true;
+  }
+  function setView(v) {
+    view = v; sessionStorage.setItem(VIEWKEY, v);
+    applyView(); render(); paintNav();
+    if (v === 'noc') root.scrollIntoView({ block: 'start' });
+  }
+  function applyView() {
+    if (!host) return;
+    [...host.children].forEach(ch => { if (ch !== root) ch.classList.toggle('nq-hide', view === 'noc'); });
+    root.querySelectorAll('.nq-tab').forEach(t => t.classList.toggle('on', t.dataset.view === view));
+    root.querySelector('#nq-strip').classList.toggle('nq-hide', view === 'noc');
+    root.querySelector('#nq-noc').classList.toggle('nq-hide', view !== 'noc');
+  }
+
+  /* =====================================================================
+     7. NOC VIEW SKELETON
+     ===================================================================== */
+  function buildNoc() {
+    root.querySelector('#nq-noc').innerHTML = `
+      <div class="nq-head">
+        <div><div class="nq-title">NOC Dashboard</div><div class="nq-sub" id="nq-src"></div></div>
+        <span class="nq-grow"></span>
+        <div id="nq-global-filters" class="nq-head" style="gap:7px;margin:0"></div>
+        <input id="nq-q" placeholder="Search ID, station, engineer, city" style="width:220px">
+      </div>
+      <div class="nq-head">
+        <div class="nq-chipsel" id="nq-st">${Object.keys(ST_LABEL).map(s => `<span data-st="${s}">${ST_LABEL[s]}</span>`).join('')}</div>
+        <span class="nq-grow"></span>
+        <select id="nq-auto" title="Auto refresh">
+          <option value="0">Auto refresh: Off</option><option value="5">Every 5 min</option><option value="10">Every 10 min</option><option value="15">Every 15 min</option><option value="30">Every 30 min</option>
+        </select>
+        <button class="nq-btn" id="nq-copy">Copy Summary</button>
+        <button class="nq-btn" id="nq-xl">Copy Table</button>
+        <button class="nq-btn" id="nq-csv">Export CSV</button>
+        <button class="nq-btn" id="nq-list">Full List</button>
+        <button class="nq-btn" id="nq-lay">NOC Columns</button>
+        <button class="nq-btn pri" id="nq-scan">Refresh Data</button>
+      </div>
+      <div class="nq-progress nq-hide" id="nq-pw"><i id="nq-pb"></i></div>
+      <div class="nq-msg" id="nq-msg"></div>
+      <div class="nq-qf" id="nq-qf"></div>
+      <div class="nq-kpis" id="nq-kpis"></div>
+      <div class="nq-filters" id="nq-chips"></div>
+      <div class="nq-grid" id="nq-panels"></div>`;
+    root.querySelector('#nq-auto').value = String(pref.auto);
+  }
+
+  /* =====================================================================
+     8. DATA PIPELINE
+     ===================================================================== */
+  const KPIS = [
+    ['all', 'Total', C.blue, r => true],
+    ['planned', 'Planned', C.green, r => r.planStatus !== 'No Plan'],
+    ['noplan', 'No Plan', C.amber, r => r.planStatus === 'No Plan'],
+    ['age7', 'Age 7+ Days', C.amber, r => r.ageDays >= 7],
+    ['today', 'Due Today', C.amber, r => r.planStatus === 'Due Today'],
+    ['passed', 'Passed Plan', C.red, r => r.over],
+    ['passed7', 'Passed > 7 Days', C.red, r => r.over && r.late > 7],
+    ['noeng', 'No Statiq ER', C.red, r => r.engBlank],
+    ['noasp', 'No ASP ER', C.purple, r => r.aspBlank],
+    ['both', 'No ER & No ASP', C.red, r => r.engBlank && r.aspBlank],
+    ['crit', 'Critical / High', C.orange, r => /critical|high/i.test(r.prio)],
+    ['hold', 'On Hold', C.purple, r => r.onHold],
+    ['new', 'New Since Refresh', C.green, r => r.isNew]
+  ];
+  const STRIP = ['passed', 'today', 'noplan', 'noeng', 'noasp', 'hold', 'new'];
+  const kpiFn = k => (KPIS.find(x => x[0] === k) || KPIS[0])[3];
+  const rawAll = () => (mode === 'scan' && store.size ? [...store.values()] : (gridRows() || []).map(norm));
+  const hasAny = (selected, value) => !selected || !selected.length || selected.includes(value);
+  const selected = v => Array.isArray(v) ? v : (v ? [v] : []);
+  const toggleSelected = (arr, value) => arr.includes(value) ? arr.filter(x => x !== value) : arr.concat(value);
+  function base() {
+    return rawAll().map(r => enrich({ ...r }))
+      .filter(r => pref.st.includes(r.status) && hasAny(pref.zone, r.zone) && hasAny(pref.state, r.state) && hasAny(pref.dept, r.dept));
+  }
+  const applyFilters = (rows, skip) => rows.filter(r =>
+    Object.entries(filters).every(([k, vals]) => k === skip || hasAny(selected(vals), fkey(r, k))) &&
+    (!q || r.blob.includes(q)));
+  function group(rows, keyFn, order) {
+    const m = {};
+    rows.forEach(r => { const k = keyFn(r); const a = m[k] = m[k] || { k, t: 0, p: 0, d: 0, n: 0 }; a.t++; if (r.over) a.p++; if (r.planStatus === 'Due Today') a.d++; if (r.planStatus === 'No Plan') a.n++; });
+    const arr = Object.values(m);
+    if (order) arr.sort((a, b) => order.indexOf(a.k) - order.indexOf(b.k)); else arr.sort((a, b) => b.t - a.t);
+    return arr;
+  }  const FNAME = { chargerType: 'Charger Type', cpo: 'CPO', eng: 'Statiq Engineer', asp: 'ASP Engineer', planStatus: 'Plan Status', aging: 'Aging', city: 'City', sub: 'Sub-type', dept: 'Department', prio: 'Priority', oem: 'OEM / Parent Account', account: 'Account', type: 'Complaint Type', aspCo: 'ASP Company', pday: 'Plan Day', state: 'State' };
+  const QF = ['chargerType', 'oem', 'account', 'cpo', 'type', 'sub', 'city', 'eng', 'aspCo', 'asp', 'prio', 'planStatus', 'aging'];
+  const fkey = (r, k) => k === 'eng' ? (r.engBlank ? '(Unassigned)' : r.eng) : k === 'asp' ? (r.aspBlank ? '(Unassigned)' : r.asp) : k === 'aspCo' ? (cell(r.aspCo) || cell(r.vendor) || '(Unassigned)') : (isBlank(r[k]) ? '-' : r[k]);
+
+  function multiSelect(key, title, values, chosen, counts = {}, compact = false) {
+    const vals = selected(chosen), count = vals.length;
+    const label = count ? `${title} · ${count} selected` : `All ${title}`;
+    const options = values.map(v => `<label class="nq-ms-opt"><input type="checkbox" data-ms-opt="${esc(key)}" value="${esc(v)}" ${vals.includes(v) ? 'checked' : ''}><span>${esc(v)}</span><span style="margin-left:auto;color:${C.light}">${counts[v] == null ? '' : counts[v]}</span></label>`).join('');
+    return `<details class="nq-ms" data-ms="${esc(key)}" ${openMultiKey === key ? 'open' : ''}><summary title="${esc(label)}">${esc(label)}</summary>
+      <div class="nq-ms-menu"><div class="nq-ms-tools"><button type="button" data-ms-all="${esc(key)}">Select all</button><button type="button" data-ms-none="${esc(key)}">Clear</button></div>
+      <input class="nq-ms-search" type="search" placeholder="Search ${esc(title)}…" data-ms-search="${esc(key)}">
+      <div class="nq-ms-options">${options || '<span class="nq-sub">No options available</span>'}</div></div></details>`;
+  }
+
+  function panel(title, field, arr, cols) {
+    const max = Math.max(1, ...arr.map(a => a.t));
+    const H = { t: 'Tickets', p: 'Passed', d: 'Today', n: 'No Plan' };
+    return `<div class="nq-panel"><h4>${title}</h4><div class="sc"><table>
+      <tr><th>${FNAME[field] || title}</th>${cols.map(c => `<th style="text-align:right">${H[c]}</th>`).join('')}</tr>
+      ${arr.map(a => `<tr class="f ${selected(filters[field]).includes(a.k) ? 'sel' : ''}" data-f="${field}" data-v="${esc(a.k)}">
+        <td class="bar" title="${esc(a.k)}"><i style="width:${(a.t / max * 100).toFixed(1)}%"></i><span>${a.k === '(Unassigned)' || a.k === '-' ? '<em class="bl">' + esc(a.k) + '</em>' : esc(field === 'dept' ? pretty(a.k) : a.k)}</span></td>
+        ${cols.map(c => `<td class="n ${c === 'p' && a.p ? 'late' : ''}">${a[c]}</td>`).join('')}</tr>`).join('') || '<tr><td class="bl">No data</td></tr>'}
+    </table></div></div>`;
+  }
+
+  function planMatrix(v) {
+    const t = today0(), days = [];
+    for (let i = 2; i <= 6; i++) days.push(fmtD(new Date(t + i * 86400000)).slice(0, 6));
+    const cols = ['Overdue', 'Today', 'Tomorrow', ...days, 'Later', 'No Plan'];
+    const m = {}, tot = {};
+    v.forEach(r => { const e = fkey(r, 'eng'); (m[e] = m[e] || {})[r.pday] = (m[e][r.pday] || 0) + 1; tot[r.pday] = (tot[r.pday] || 0) + 1; });
+    const engs = Object.keys(m).sort((a, b) => ((m[b].Overdue || 0) - (m[a].Overdue || 0)) || (Object.values(m[b]).reduce((x, y) => x + y, 0) - Object.values(m[a]).reduce((x, y) => x + y, 0)));
+    const cls = c => c === 'Overdue' ? 'late' : c === 'Today' ? 'today' : c === 'No Plan' ? 'bl' : '';
+    const td = (e, c, n) => n ? `<td class="n mx ${cls(c)} ${selected(filters.eng).includes(e) && selected(filters.pday).includes(c) ? 'sel' : ''}" data-mx-e="${esc(e)}" data-mx-d="${esc(c)}">${n}</td>` : '<td class="n z">·</td>';
+    return `<div class="nq-panel nq-wide"><h4>Planned Date × Statiq Engineer <span class="nq-sub" style="font-weight:400">Date-wise planned complaints · click any number to open that list</span></h4>
+      <div class="sc" style="max-height:320px"><table class="nq-mx">
+      <tr><th>Statiq Engineer</th>${cols.map(c => `<th style="text-align:right">${c}</th>`).join('')}<th style="text-align:right">Total</th></tr>
+      <tr class="tot"><td><b>All engineers</b></td>${cols.map(c => td('', c, tot[c] || 0)).join('')}<td class="n"><b>${v.length}</b></td></tr>
+      ${engs.map(e => `<tr><td title="${esc(e)}">${e === '(Unassigned)' ? '<em class="bl">(Unassigned)</em>' : esc(e)}</td>${cols.map(c => td(e, c, m[e][c] || 0)).join('')}<td class="n"><b>${Object.values(m[e]).reduce((x, y) => x + y, 0)}</b></td></tr>`).join('')}
+      </table></div></div>`;
+  }
+
+  /* =====================================================================
+     9. RENDER
+     ===================================================================== */
+  function render() {
+    if (!mount()) return;
+    applyView();
+    const all = rawAll();
+    const b = base(), fb = applyFilters(b);
+    const updated = scannedAt ? new Date(scannedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '';
+    const src = (mode === 'scan' && store.size) ? `Updated ${updated} · ${store.size} open tickets loaded` : `Showing current page only · click Refresh Data`;
+    root.querySelector('#nq-tbadge').textContent = (mode === 'scan' && store.size) ? b.filter(r => r.over).length : '';
+
+    root.querySelector('#nq-strip').innerHTML = STRIP.map(k => {
+      const [, l, c, fn] = KPIS.find(x => x[0] === k);
+      return `<div class="nq-pill" data-go="${k}"><span class="nq-dot" style="background:${c}"></span>${l}<b>${b.filter(fn).length}</b></div>`;
+    }).join('') + `<span class="nq-meta">NOC · ${pref.zone.length ? pref.zone.join(', ') : 'All zones'}${pref.dept.length ? ' · ' + pref.dept.map(pretty).join(', ') : ''} · ${src}</span>`;
+
+    if (view !== 'noc') { paintGrid(); return; }
+
+    const zones = [...new Set(all.map(r => r.zone).filter(z => !isBlank(z)))].sort();
+    const states = [...new Set(all.filter(r => !pref.zone.length || pref.zone.includes(r.zone)).map(r => r.state).filter(z => !isBlank(z)))].sort();
+    const depts = [...new Set(all.map(r => r.dept).filter(z => !isBlank(z)))].sort();
+    root.querySelector('#nq-global-filters').innerHTML =
+      multiSelect('pref-zone', 'Zones', zones, pref.zone) +
+      multiSelect('pref-state', 'States', states, pref.state) +
+      multiSelect('pref-dept', 'Departments', depts, pref.dept);
+    root.querySelector('#nq-src').textContent = `${pref.zone.length ? pref.zone.join(', ') : 'All zones'}${pref.state.length ? ' · ' + pref.state.join(', ') : ''}${pref.dept.length ? ' · ' + pref.dept.map(pretty).join(', ') : ''} · ${src}${pref.auto ? ' · auto ' + pref.auto + ' min' : ''}`;
+    root.querySelectorAll('[data-st]').forEach(s => s.classList.toggle('on', pref.st.includes(s.dataset.st)));
+    root.querySelector('#nq-lay').classList.toggle('on', pref.layout);
+    root.querySelector('#nq-list').classList.toggle('on', showList);
+
+    root.querySelector('#nq-qf').innerHTML = QF.map(k => {
+      const pool = applyFilters(b, k), cnt = {};
+      pool.forEach(r => { const v = fkey(r, k); cnt[v] = (cnt[v] || 0) + 1; });
+      const opts = Object.keys(cnt).sort((a, c) => cnt[c] - cnt[a]);
+      selected(filters[k]).forEach(v => { if (!opts.includes(v)) opts.unshift(v); });
+      return `<div class="nq-qfi ${selected(filters[k]).length ? 'on' : ''}"><span>${FNAME[k]}</span>${multiSelect(k, FNAME[k], opts, filters[k], cnt, true)}</div>`;
+    }).join('');
+
+    root.querySelector('#nq-kpis').innerHTML = KPIS.map(([k, l, c, fn]) =>
+      `<div class="nq-card ${kpi === k ? 'on' : ''}" data-k="${k}"><div class="l"><span class="nq-dot" style="background:${c}"></span>${l}</div><div class="v">${fb.filter(fn).length}</div></div>`).join('');
+
+    const v = fb.filter(kpiFn(kpi)); lastView = v;
+    const chips = Object.entries(filters).map(([k, vals]) => `<span class="nq-fchip" data-x="${k}">${FNAME[k] || k}: ${esc(selected(vals).join(', '))} ✕</span>`);
+    [['Zone', pref.zone, 'pref-zone'], ['State', pref.state, 'pref-state'], ['Department', pref.dept, 'pref-dept']].forEach(([name, vals, key]) => {
+      if (vals.length) chips.push(`<span class="nq-fchip" data-pref-clear="${key}">${name}: ${esc(vals.join(', '))} ✕</span>`);
+    });
+    if (kpi !== 'all') chips.unshift(`<span class="nq-fchip" data-xk="1">${KPIS.find(x => x[0] === kpi)[1]} ✕</span>`);
+    root.querySelector('#nq-chips').innerHTML = chips.length ? chips.join('') + `<span class="nq-fchip clear" data-clear="1">Clear all</span>` : '';
+
+    const top = v.slice().sort((a, b) => b.score - a.score).slice(0, pref.topN);
+    const sv = (r, k) => k === 'score' ? r.score : VIEW[+k][0] === 'Planned Date' ? (r.late == null ? null : -r.late) : VIEW[+k][1](r);
+    const listRows = showList ? v.slice().sort((a, b) => {
+      let x = sv(a, sortKey), y = sv(b, sortKey);
+      if (x === '' || x == null) x = -1e9;
+      if (y === '' || y == null) y = -1e9;
+      return (x > y ? 1 : x < y ? -1 : 0) * sortDir;
+    }) : [];
+
+    const row = r => `<tr class="${r.over ? 'ovr' : ''}">${VIEW.map(([h, fn], i) => {
+      const val = cell(fn(r));
+      if (i === 0) return `<td><span class="lnk" data-id="${esc(val)}" title="Open complaint">${esc(val)}</span><span class="cp" data-cp="${esc(val)}" title="Copy ID">⧉</span>${r.isNew ? '<span class="new">NEW</span>' : ''}</td>`;
+      if (h === 'Planned Date') return `<td class="${r.over ? 'late' : ''}">${val ? esc(val) : '<em class="bl">No plan</em>'}</td>`;
+      if (h === 'Remarks') return `<td class="why" title="${esc(val)}">${esc(val)}</td>`;
+      if (h === 'ER Planned Below Schedule') return `<td class="${r.over ? 'late' : ''}">${esc(val)}</td>`;
+      return `<td class="${typeof fn(r) === 'number' ? 'n' : ''}" title="${esc(val)}">${esc(val)}</td>`;
+    }).join('')}</tr>`;
+
+    const HEAD = sortable => `<tr>${VIEW.map(([h], i) => `<th ${sortable ? `data-sort="${i}"` : ''}>${h}${sortable && sortKey === String(i) ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr>`;
+
+    root.querySelector('#nq-panels').innerHTML =
+      planMatrix(v) +
+      panel('CPO Wise', 'cpo', group(v, r => r.cpo), ['t', 'p']) +
+      panel('Statiq Engineer', 'eng', group(v, r => fkey(r, 'eng')), ['t', 'p', 'd', 'n']) +
+      panel('ASP Engineer', 'asp', group(v, r => fkey(r, 'asp')), ['t', 'p']) +
+      panel('Plan Status', 'planStatus', group(v, r => r.planStatus, ['Passed', 'Due Today', 'Upcoming', 'No Plan']), ['t']) +
+      panel('Ticket Aging', 'aging', group(v, r => r.aging, ['0-2 days', '3-7 days', '8-15 days', '16-30 days', '30+ days']), ['t', 'p']) +
+      panel('City Wise', 'city', group(v, r => isBlank(r.city) ? '-' : r.city), ['t', 'p']) +
+      panel('Issue Type', 'sub', group(v, r => r.sub || r.type || '-'), ['t', 'p']) +
+      panel('Department', 'dept', group(v, r => isBlank(r.dept) ? '-' : r.dept), ['t', 'p', 'd', 'n']) +
+      panel('Priority', 'prio', group(v, r => r.prio || '-', ['Critical', 'High', 'Medium', 'Low', '-']), ['t', 'p']) +
+      `<div class="nq-panel nq-wide"><h4>Action Queue · Top
+          <select id="nq-topn" style="height:24px">${[10, 25, 50, 100].map(n => `<option ${pref.topN === n ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          <span class="nq-sub" style="font-weight:400">Plan passed → Due today → No engineer → No plan → Age</span></h4>
+        <div class="sc" style="max-height:440px"><table class="nq-action-table">${HEAD(false)}${top.map(row).join('') || '<tr><td class="bl">Nothing pending</td></tr>'}</table></div></div>` +
+      (showList ? `<div class="nq-panel nq-wide" id="nq-full"><h4>All Tickets in View (${listRows.length})</h4><div class="sc" style="max-height:520px"><table class="nq-action-table">${HEAD(true)}${listRows.slice(0, 1500).map(row).join('')}</table></div></div>` : '');
+  }
+
+  function paintGrid() {
+    const rows = gridRows(); if (!rows) return;
+    const t = today0();
+    document.querySelectorAll('.ag-center-cols-container .ag-row, .ag-pinned-left-cols-container .ag-row').forEach(el => {
+      const r = rows[+el.getAttribute('row-index')]; if (!r) return;
+      const d = parseDate(rt(r.planned_date)), open = OPEN_ST.includes(statusOf(r.status));
+      const late = d ? Math.round((t - new Date(d).setHours(0, 0, 0, 0)) / 86400000) : null;
+      el.classList.toggle('nq-over', open && late > 0);
+      el.classList.toggle('nq-today', open && late === 0);
+      el.classList.toggle('nq-noeng', open && isBlank(rt(r.assigned_engineer)));
+    });
+  }
+
+  const btn = l => document.querySelector(`button[aria-label="${l}"]`);
+  const firstId = () => { const r = gridRows(); return r && r[0] ? rt(r[0].complaint_id) + '|' + r.length : ''; };
+  async function waitChange(prev) { for (let i = 0; i < 120; i++) { await sleep(150); const n = firstId(); if (n && n !== prev && !document.querySelector('img[src*="data_loader"]')) return true; } return false; }
+  const totalPages = () => { const n = [...document.querySelectorAll('button[aria-label^="Go to page"],button[aria-label^="page "]')].map(b => +b.textContent.trim()).filter(Boolean); return n.length ? Math.max(...n) : 1; };
+  async function trySize60() {
+    if ((gridRows() || []).length >= 60) return;
+    const lab = [...document.querySelectorAll('p,span,div')].find(e => e.childElementCount === 0 && e.textContent.trim() === 'Showing');
+    const sel = lab && lab.parentElement.querySelector('[role=combobox],[aria-haspopup=listbox],.MuiSelect-select');
+    if (!sel) return;
+    sel.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    await sleep(300);
+    const opt = [...document.querySelectorAll('li[role=option],li')].find(li => li.textContent.trim() === '60');
+    if (opt) { const p = firstId(); opt.click(); await waitChange(p); }
+  }
+
+  async function autoStatus() {
+    const inp = [...document.querySelectorAll('input')].find(i => i.placeholder === 'Select Status');
+    const cont = inp && inp.closest('[class*="MultipleSelectChips_list_container"]');
+    if (!cont) return false;
+    const list = cont.querySelector('[class*="selectList"]');
+    const shown = () => list && getComputedStyle(list).display !== 'none';
+    if (!shown()) { inp.click(); await sleep(400); }
+    const want = /^(open|in progress|under observation)$/i;
+    for (const li of [...cont.querySelectorAll('li')]) {
+      const cb = li.querySelector('input[type=checkbox]'); if (!cb) continue;
+      if (want.test(li.textContent.trim()) !== cb.checked) { const p = firstId(); cb.click(); await waitChange(p); await sleep(200); }
+    }
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    document.body.click();
+    await sleep(800);
+    return true;
+  }
+
+  const msg = t => { const m = root.querySelector('#nq-msg'); if (m) m.textContent = t; };
+  async function scan() {
+    if (scanning) { stopScan = true; return; }
+    if (!mount()) return;
+    if (drawerOpen()) { say('Close the open complaint first, then Refresh'); return; }
+    await trySize60();
+    let pages = totalPages(), per = (gridRows() || []).length || 10;
+    if (pages * per > 8000) {
+      msg('Applying status filter: Open, In Progress, Under Observation…');
+      await autoStatus(); await trySize60(); await sleep(800);
+      pages = totalPages(); per = (gridRows() || []).length || 10;
+    }
+    if (pages * per > 8000) { msg(`Too many tickets (${pages} pages). Select Open, In Progress and Under Observation in Cristalina's status filter, then Refresh.`); return; }
+    scanning = true; stopScan = false;
+    const sb = root.querySelector('#nq-scan'); if (sb) sb.textContent = 'Stop';
+    root.querySelector('#nq-pw').classList.remove('nq-hide');
+    const fresh = new Map();
+    const f = btn('Go to first page'); if (f && !f.disabled) { const p = firstId(); f.click(); await waitChange(p); }
+    let page = 1;
+    while (true) {
+      (gridRows() || []).forEach(r => { const n = norm(r); if (n.id) fresh.set(n.id, n); });
+      const pb = root.querySelector('#nq-pb'); if (pb) pb.style.width = Math.min(100, page / pages * 100) + '%';
+      msg(`Loading page ${page} of ${pages} · ${fresh.size} tickets`);
+      const nx = btn('Go to next page');
+      if (stopScan || !nx || nx.disabled) break;
+      const p = firstId(); nx.click();
+      if (!(await waitChange(p))) { msg('Page load slow — partial data loaded.'); break; }
+      page++;
+    }
+    const oldIds = new Set(store.keys());
+    newIds = new Set(oldIds.size >= fresh.size * 0.5 ? [...fresh.keys()].filter(id => !oldIds.has(id)) : []);
+    store = fresh; scannedAt = Date.now(); mode = 'scan';
+    try { localStorage.setItem(CACHE, JSON.stringify({ at: scannedAt, rows: [...store.values()], newIds: [...newIds] })); } catch (e) {}
+    const back = btn('Go to first page'); if (back && !back.disabled) back.click();
+    scanning = false; if (sb) sb.textContent = 'Refresh Data';
+    root.querySelector('#nq-pw').classList.add('nq-hide');
+    msg(`Updated ${new Date().toLocaleTimeString('en-IN')} · ${store.size} tickets · ${newIds.size} new since last refresh`);
+    if (newIds.size && oldIds.size) say(`${newIds.size} new complaint(s) since last refresh`, 5000);
+    render();
+  }
+
+  /* =====================================================================
+     11. OUTPUTS
+     ===================================================================== */
+  function summary() {
+    const v = applyFilters(base()); const c = k => v.filter(kpiFn(k)).length;
+    const top = (arr, n) => arr.slice(0, n).map(a => `  • ${a.k}: ${a.t}${a.p ? ` (${a.p} passed)` : ''}`).join('\n');
+    const act = v.slice().sort((a, b) => b.score - a.score).slice(0, 10)
+      .map(r => `  ${r.id} | ${r.city || r.state} | ${isBlank(r.eng) ? 'No ER' : r.eng} | ${r.ageDays}d | ${r.planFmt || 'No plan'}`).join('\n');
+    return `*Complaints Dashboard — ${pref.zone.length ? pref.zone.join(', ') : 'All'} Zone${pref.state.length ? ' / ' + pref.state.join(', ') : ''}${pref.dept.length ? ' / ' + pref.dept.map(pretty).join(', ') : ''}*
+${new Date().toLocaleString('en-IN')}
+
+Total: ${c('all')} | Planned: ${c('planned')} | No Plan: ${c('noplan')}
+Age 7+ days: ${c('age7')} | Due Today: ${c('today')} | Passed Plan: ${c('passed')}
+No Statiq ER: ${c('noeng')} | No ASP ER: ${c('noasp')} | On Hold: ${c('hold')}*Statiq Engineer*
+${top(group(v, r => r.engBlank ? '(Unassigned)' : r.eng), 10)}
+
+*CPO wise*
+${top(group(v, r => r.cpo), 8)}
+
+*Top 10 Action Queue* (ID | City | ER | Age | Plan)
+${act}`;
+  }
+
+  const sortedView = () => lastView.slice().sort((a, b) => b.score - a.score);
+
+  function csv() {
+    const lines = [VIEW.map(c => c[0]).join(',')].concat(
+      sortedView().map(r => VIEW.map(c => '"' + cell(c[1](r)).replace(/"/g, '""') + '"').join(','))
+    );
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\n')], { type: 'text/csv' }));
+    a.download = `NOC_complaints_${pref.zone.length ? pref.zone.join('-').replace(/[^a-z0-9-]/gi, '') : 'all'}_${kpi}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+  }
+
+  /* =====================================================================
+     12. NOC COLUMN LAYOUT FOR CRISTALINA TABLE
+     ===================================================================== */
+  let origDefs = null, layApi = null;
+
+  const LAY_ORDER = [
+    'complaint_id', 'charger_name', 'cin', 'nq_state', 'nq_city',
+    'problem_reported', 'nq_address', 'nq_cust', 'nq_mob', 'nq_oem',
+    'nq_cpo', 'nq_spare', 'nq_age', 'nq_tat', 'nq_c1', 'nq_rating',
+    'nq_dep', 'nq_rem', 'nq_aspco', 'planned_date', 'nq_aspeng',
+    'assigned_engineer', 'nq_hold', 'nq_comment', 'nq_below'
+  ];
+
+  const ecache = new WeakMap();
+  const E = d => {
+    let v = ecache.get(d);
+    if (!v) {
+      v = enrich(norm(d));
+      ecache.set(d, v);
+    }
+    return v;
+  };
+
+  function buildDefs() {
+    const O = Object.fromEntries(origDefs.map(c => [c.field || c.colId, c]));
+    const cs = { display: 'flex', alignItems: 'center', fontSize: '12px', color: C.navy };
+
+    const T = (id, h, fn, w = 130) => ({
+      colId: 'nq_' + id,
+      headerName: h,
+      width: w,
+      cellStyle: cs,
+      valueGetter: p => p.data ? fn(p.data) : '',
+      tooltipValueGetter: p => p.value
+    });
+
+    const txt = k => d => cell(rt(d[k]));
+    const X = (k, h) => O[k] ? { ...O[k], headerName: h } : T(k, h, txt(k));
+    const P = (d, w) => ({ ...d, pinned: 'left', lockPinned: true, width: w || d.width });
+
+    return [
+      P(X('complaint_id', 'Complaint-ID'), 110),
+      P(X('charger_name', 'Charger Name'), 170),
+      P(X('cin', 'CIN'), 125),
+      P(T('state', 'State', txt('state')), 100),
+      P(T('city', 'City', txt('city')), 105),
+      P(X('problem_reported', 'Reported Problem'), 190),
+
+      T('address', 'Address', txt('address'), 200),
+      T('cust', 'Customer Name', txt('customer_name'), 140),
+      T('mob', 'Mobile Number', txt('customer_number'), 130),
+      T('oem', 'OEM', txt('parent_account_name'), 100),
+      T('cpo', 'CPO', d => E(d).cpo, 110),
+      T('spare', 'Required Spare', txt('part_replaced'), 120),
+      T('age', 'Ageing', d => E(d).ageDays, 90),
+      T('tat', 'TAT in Hrs', d => E(d).tatHrs, 100),
+      T('c1', 'Column1', () => '', 90),
+      T('rating', 'Rating', () => '', 80),
+      T('dep', 'Dependency', () => '', 110),
+      T('rem', 'Remarks', d => E(d).why, 200),
+      T('aspco', 'ASP ER Name2', d => cell(rt(d.asp_engineering_company_name)) || cell(rt(d.assigned_vendor)), 150),
+      X('planned_date', 'Planned Date'),
+      {
+        colId: 'nq_aspeng',
+        headerName: 'ASP engineer Name',
+        width: 170,
+        cellStyle: cs,
+        cellRenderer: p => (p.data && p.data.assigned_asp_engineer) || ''
+      },
+      X('assigned_engineer', 'Statiq Engineer'),
+      T('hold', 'On Hold', d => E(d).holdTxt, 130),
+      T('comment', 'Latest Comment', d => E(d).comment, 180),
+      T('below', 'ER Planned Below Schedule', d => E(d).below, 180)
+    ].concat(origDefs.filter(c =>
+      !['complaint_id', 'charger_name', 'cin', 'problem_reported', 'planned_date', 'assigned_engineer'].includes(c.field)
+    ));
+  }
+
+  function applyLayout(force) {
+    const api = gridApi();
+    if (!api) return;
+
+    if (api !== layApi) {
+      layApi = api;
+      origDefs = null;
+    }
+
+    const cur = api.getGridOption('columnDefs') || [];
+    const ours = cur.some(c => c.colId === 'nq_state' || c.colId === 'sq_state');
+
+    if (!origDefs && !ours) origDefs = cur;
+    if (!origDefs) return;
+
+    if (!pref.layout) {
+      if (ours) api.setGridOption('columnDefs', origDefs);
+      return;
+    }
+
+    if (ours && !force) {
+      const ids = api.getColumns().map(c => c.getColId());
+      if (
+        LAY_ORDER.every((id, i) => ids[i] === id) &&
+        api.getColumns().slice(0, 6).every(c => c.getPinned() === 'left')
+      ) return;
+
+      if (!cur.some(c => c.colId === 'nq_state'))
+        api.setGridOption('columnDefs', buildDefs());
+    } else {
+      api.setGridOption('columnDefs', buildDefs());
+    }
+
+    const all = api.getColumns().map(c => c.getColId());
+    const PIN = [
+      'complaint_id', 'charger_name', 'cin',
+      'nq_state', 'nq_city', 'problem_reported'
+    ];
+
+    api.applyColumnState({
+      state: LAY_ORDER.concat(all.filter(x => !LAY_ORDER.includes(x)))
+        .map(colId => ({
+          colId,
+          pinned: PIN.includes(colId) ? 'left' : null
+        })),
+      applyOrder: true
+    });
+  }
+
+  /* =====================================================================
+     12b. OPEN ANY COMPLAINT · SPLIT DRAWER · LIVE SYNC
+     ===================================================================== */
+  const cdPaper = () => [...document.querySelectorAll('.MuiDrawer-paper')]
+    .find(p => /Complaint ID/.test((p.firstElementChild && p.textContent.slice(0, 200)) || ''));
+
+  const drawerOpen = () => !!cdPaper();
+
+  function findOpener(v, d = 0) {
+    if (!v || typeof v !== 'object' || d > 8) return null;
+
+    if (Array.isArray(v)) {
+      for (const x of v) {
+        const r = findOpener(x, d + 1);
+        if (r) return r;
+      }
+      return null;
+    }
+
+    const p = v.props || {};
+    if (typeof p.onClick === 'function' && /handleComplaintDetails/.test(String(p.onClick)))
+      return p.onClick;
+
+    return findOpener(p.children, d + 1);
+  }
+
+  const rowById = id => (gridRows() || []).find(r =>
+    (rt(r.complaint_id).match(/\d+/) || [])[0] === String(id)
+  );
+
+  const cSearch = () => [...document.querySelectorAll('input')]
+    .find(i => i.placeholder === 'Search' && !i.closest('#nq-root'));
+
+  const setInput = (el, val) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true
+    }));
+  };
+
+  let restoreSearch = null, opening = false, drawerSeen = null;
+
+  async function openComplaint(id) {
+    if (opening || scanning) {
+      say(scanning ? 'Data refresh running — wait a moment' : 'Opening…');
+      return;
+    }
+
+    opening = true;
+
+    try {
+      let row = rowById(id);
+
+      if (!row) {
+        const s = cSearch();
+        if (!s) {
+          say('Search box not found');
+          return;
+        }
+
+        if (restoreSearch === null) restoreSearch = s.value;
+
+        say('Opening ' + id + '…', 1500);
+        setInput(s, String(id));
+
+        for (let i = 0; i < 60 && !(row = rowById(id)); i++)
+          await sleep(150);
+      }
+
+      const fn = row && findOpener(row.complaint_id);
+      if (fn) fn();
+      else say('Complaint ' + id + ' not found in Cristalina');
+
+    } finally {
+      opening = false;
+    }
+  }
+
+  const STMAP = {
+    'open': 'OPEN',
+    'in progress': 'IN_PROGRESS',
+    'under observation': 'UNDER_OBSERVATION',
+    'resolved': 'RESOLVED',
+    'deferred': 'DEFERRED'
+  };
+
+  function watchDrawer() {
+    const p = cdPaper();
+
+    if (p) {
+      p.classList.add('nq-cd');
+
+      const box = p.firstElementChild;
+      if (box && box.children.length >= 4) box.classList.add('nq-split');
+
+      const idEl = [...p.querySelectorAll('span')]
+        .find(s => /^\d{3,}$/.test(s.textContent.trim()));
+
+      const stEl = p.querySelector('.MuiSelect-select');
+      const pdEl = [...p.querySelectorAll('input[type=date]')].find(i => i.value);
+
+      if (idEl) drawerSeen = {
+        id: idEl.textContent.trim(),
+        status: stEl ? STMAP[stEl.textContent.trim().toLowerCase()] : null,
+        plan: pdEl ? pdEl.value : null
+      };
+
+      return;
+    }
+
+    if (drawerSeen) {
+      const d = drawerSeen;
+      drawerSeen = null;
+
+      const r = store.get(d.id);
+
+      if (r) {
+        if (d.status) r.status = d.status;
+        if (d.plan) r.plan = d.plan;
+        saveCache();
+      }
+
+      if (restoreSearch !== null) {
+        const s = cSearch();
+        const v = restoreSearch;
+        restoreSearch = null;
+        if (s && s.value !== v) setInput(s, v);
+      }
+
+      render();
+    }
+  }
+
+  const saveCache = () => {
+    try {
+      localStorage.setItem(CACHE, JSON.stringify({
+        at: scannedAt,
+        rows: [...store.values()],
+        newIds: [...newIds]
+      }));
+    } catch (e) {}
+  };
+
+  function syncVisible() {
+    if (mode !== 'scan' || !store.size || scanning) return false;
+
+    let changed = false;
+
+    (gridRows() || []).forEach(raw => {
+      const n = norm(raw);
+      if (!n.id) return;
+
+      const o = store.get(n.id);
+
+      if (!o) {
+        if (OPEN_ST.includes(n.status)) {
+          store.set(n.id, n);
+          newIds.add(n.id);
+          changed = true;
+        }
+        return;
+      }
+
+      if (
+        o.status !== n.status ||
+        o.plan !== n.plan ||
+        o.eng !== n.eng ||
+        o.asp !== n.asp ||
+        o.onHold !== n.onHold
+      ) {
+        store.set(n.id, n);
+        changed = true;
+      }
+    });
+
+    if (changed) saveCache();
+    return changed;
+  }
+
+  /* =====================================================================
+     13. EVENTS
+     ===================================================================== */
+  root.addEventListener('click', e => {
+    const t = e.target, $ = s => t.closest(s);
+    let el;
+
+    if ((el = $('[data-view]'))) {
+      setView(el.dataset.view);
+      return;
+    }
+
+    if ((el = $('[data-go]'))) {
+      kpi = el.dataset.go;
+      filters = {};
+      setView('noc');
+      return;
+    }
+
+    if ((el = $('[data-k]'))) {
+      kpi = kpi === el.dataset.k ? 'all' : el.dataset.k;
+      render();
+      return;
+    }
+
+    if ((el = $('[data-f]'))) {
+      const f = el.dataset.f, v = el.dataset.v;
+      filters[f] = toggleSelected(selected(filters[f]), v);
+      if (!filters[f].length) delete filters[f];
+      render();
+      return;
+    }
+
+    if ((el = $('[data-x]'))) {
+      delete filters[el.dataset.x];
+      render();
+      return;
+    }
+
+    if ((el = $('[data-pref-clear]'))) {
+      pref[el.dataset.prefClear.replace('pref-', '')] = [];
+      savePref();
+      render();
+      return;
+    }
+
+    if ($('[data-xk]')) {
+      kpi = 'all';
+      render();
+      return;
+    }
+
+    if ($('[data-clear]')) {
+      filters = {};
+      kpi = 'all';
+      return;
+    }
+
+    if ((el = $('[data-sort]'))) {
+      const k = el.dataset.sort;
+      sortDir = sortKey === k ? -sortDir : (k === '0' ? 1 : -1);
+      sortKey = k;
+      render();
+      return;
+    }
+
+    if ((el = $('[data-cp]'))) {
+      navigator.clipboard && navigator.clipboard.writeText(el.dataset.cp);
+      say('Copied ' + el.dataset.cp);
+      return;
+    }
+
+    if ((el = $('[data-id]'))) {
+      openComplaint(el.dataset.id);
+      return;
+    }
+
+    if ((el = $('[data-mx-d]'))) {
+      const e2 = el.dataset.mxE, d2 = el.dataset.mxD;
+      if (e2) filters.eng = [e2];
+      else delete filters.eng;
+      filters.pday = [d2];
+      kpi = 'all';
+      showList = true;
+      render();
+
+      setTimeout(() => {
+        const l = root.querySelector('#nq-full');
+        l && l.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      }, 50);
+      return;
+    }
+
+    if ((el = $('[data-st]'))) {
+      const s = el.dataset.st;
+      pref.st = pref.st.includes(s)
+        ? pref.st.filter(x => x !== s)
+        : pref.st.concat(s);
+      savePref();
+      render();
+      return;
+    }
+
+    switch (t.id) {
+      case 'nq-scan':
+        scan();
+        break;
+      case 'nq-csv':
+        csv();
+        break;
+      case 'nq-xl':
+        navigator.clipboard.writeText(tsv(sortedView()))
+          .then(() => say(`${lastView.length} rows copied — paste in Excel / Google Sheet`));
+        break;
+      case 'nq-copy':
+        navigator.clipboard.writeText(summary())
+          .then(() => say('Summary copied — paste in WhatsApp / Slack'));
+        break;
+      case 'nq-list':
+        showList = !showList;
+        render();
+        break;
+      case 'nq-lay':
+        pref.layout = !pref.layout;
+        savePref();
+        applyLayout(true);
+        render();
+        say(pref.layout ? 'Complaints table: NOC column format ON' : 'Complaints table: original columns');
+        break;
+    }
+  });
+
+  root.addEventListener('change', e => {
+    const id = e.target.id, val = e.target.value;
+
+    if (e.target.matches('[data-ms-opt]')) {
+      const key = e.target.dataset.msOpt, value = e.target.value;
+      openMultiKey = key;
+
+      if (key.startsWith('pref-')) {
+        const pk = key.slice(5);
+        pref[pk] = toggleSelected(selected(pref[pk]), value);
+
+        if (pk === 'zone')
+          pref.state = pref.state.filter(st =>
+            rawAll().some(r => r.state === st && pref.zone.includes(r.zone))
+          );
+
+        savePref();
+      } else {
+        filters[key] = toggleSelected(selected(filters[key]), value);
+        if (!filters[key].length) delete filters[key];
+      }
+
+      render();
+      return;
+    }
+
+    if (id === 'nq-auto') {
+      pref.auto = +val;
+      setAuto();
+    } else if (id === 'nq-topn') {
+      pref.topN = +val;
+    } else {
+      return;
+    }
+
+    savePref();
+    render();
+  });
+
+  root.addEventListener('click', e => {
+    const b = e.target.closest('[data-ms-all],[data-ms-none]');
+    if (!b) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const key = b.dataset.msAll || b.dataset.msNone;
+    const opts = [...root.querySelectorAll(`[data-ms-opt="${CSS.escape(key)}"]`)].map(x => x.value);
+    openMultiKey = key;
+
+    const values = b.hasAttribute('data-ms-all') ? opts : [];
+
+    if (key.startsWith('pref-')) {
+      const pk = key.slice(5);
+      pref[pk] = values;
+      savePref();
+    } else {
+      if (values.length) filters[key] = values;
+      else delete filters[key];
+    }
+
+    render();
+  });
+
+  root.addEventListener('input', e => {
+    if (e.target.id === 'nq-q') {
+      q = e.target.value.trim().toLowerCase();
+      render();
+      return;
+    }
+
+    if (e.target.matches('[data-ms-search]')) {
+      const term = e.target.value.toLowerCase();
+      const menu = e.target.closest('.nq-ms-menu');
+
+      menu.querySelectorAll('.nq-ms-opt').forEach(o => {
+        o.style.display = o.textContent.toLowerCase().includes(term) ? 'flex' : 'none';
+      });
+    }
+  });
+
+  /* =====================================================================
+     14. LIVE: auto refresh, SPA navigation, grid changes
+     ===================================================================== */
+  let autoT;
+
+  function setAuto() {
+    clearInterval(autoT);
+
+    if (pref.auto) autoT = setInterval(() => {
+      if (
+        !scanning &&
+        !opening &&
+        !drawerOpen() &&
+        restoreSearch === null &&
+        document.visibilityState === 'visible' &&
+        root.isConnected
+      ) scan();
+    }, pref.auto * 60000);
+  }
+
+  setAuto();
+
+  const maybeAuto = () => setTimeout(() => {
+    if (
+      pref.auto &&
+      root.isConnected &&
+      !scanning &&
+      !drawerOpen() &&
+      (!scannedAt || Date.now() - scannedAt > pref.auto * 60000)
+    ) scan();
+  }, 3000);
+
+  let lastKey = '', tmr;
+
+  function tick() {
+    mountNav();
+    paintNav();
+    watchDrawer();
+
+    if (!onComplaints()) {
+      if (root.isConnected) root.remove();
+      host = null;
+      return;
+    }
+
+    try { applyLayout(); } catch (e) {}
+
+    if (!root.isConnected) {
+      if (mount()) {
+        render();
+        maybeAuto();
+      }
+      return;
+    }
+
+    if (host)
+      [...host.children].forEach(ch => {
+        if (ch !== root && view === 'noc' && !ch.classList.contains('nq-hide'))
+          ch.classList.add('nq-hide');
+      });
+
+    if (scanning) return;
+
+    const k = firstId();
+
+    if (k !== lastKey) {
+      lastKey = k;
+      syncVisible();
+      render();
+    } else {
+      paintGrid();
+    }
+  }
+
+  new MutationObserver(() => {
+    if (!tmr) tmr = setTimeout(() => {
+      tmr = null;
+      try { tick(); } catch (e) { console.warn('[NOC]', e); }
+    }, 350);
+  }).observe(document.body, { childList: true, subtree: true });
+
+  setInterval(() => {
+    if (!scanning && root.isConnected) render();
+  }, 60000);
+
+  tick();
+})();
